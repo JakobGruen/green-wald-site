@@ -1,0 +1,61 @@
+name: deploy
+
+# Every push to main builds the image, pushes it to GHCR by commit, renders deploy/ with its digest and publishes the
+# result as the OCI artifact ghcr.io/jakobgruen/green-wald-site-manifests, tag `main`. Flux on green-wald follows that
+# tag (jakob-claude infra/k3s/apps). Nothing is written back to the repository; rollback is a revert.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/jakobgruen/green-wald-site
+  ARTIFACT: oci://ghcr.io/jakobgruen/green-wald-site-manifests
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache,mode=max
+      - uses: fluxcd/flux2/action@23dcfe98fe672acdf44ecd9c60cbac41b57f5de8 # v2.10.1
+        with:
+          version: 2.10.1
+      - name: Render with the image digest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/artifact"
+          kubectl kustomize deploy | sed "s|$IMAGE:unset|$IMAGE@${{ steps.build.outputs.digest }}|" > "$RUNNER_TEMP/artifact/manifests.yaml"
+          if grep -n ':unset' "$RUNNER_TEMP/artifact/manifests.yaml"; then echo "::error::an image has no digest"; exit 1; fi
+          grep -c '@sha256:' "$RUNNER_TEMP/artifact/manifests.yaml"
+      - name: Push the manifests and move the tag
+        run: |
+          set -euo pipefail
+          flux push artifact "$ARTIFACT:sha-$GITHUB_SHA" --path="$RUNNER_TEMP/artifact" \
+            --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --revision="$GITHUB_REF_NAME@sha1:$GITHUB_SHA" \
+            --creds="${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}"
+          flux tag artifact "$ARTIFACT:sha-$GITHUB_SHA" --tag main --creds="${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}"
