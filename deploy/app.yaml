@@ -1,0 +1,64 @@
+# green-wald.de on the green-wald k3s cluster (jakob-claude #438). CI pins the image by digest and publishes this
+# directory, rendered, as the OCI artifact ghcr.io/jakobgruen/green-wald-site-manifests:main; Flux applies it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: green-wald-site
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: site
+  namespace: green-wald-site
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels: {app: site}
+  template:
+    metadata:
+      labels: {app: site}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: nginx
+          image: ghcr.io/jakobgruen/green-wald-site:unset
+          ports:
+            - {name: http, containerPort: 80}
+          readinessProbe:
+            httpGet: {path: /, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /, port: http}
+            periodSeconds: 30
+          resources:
+            requests: {cpu: 5m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: site
+  namespace: green-wald-site
+spec:
+  selector: {app: site}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+# TLS comes from Traefik's default certificate (the *.green-wald.de wildcard, which also covers the apex).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: site
+  namespace: green-wald-site
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: green-wald.de
+      http: &site
+        paths:
+          - {path: /, pathType: Prefix, backend: {service: {name: site, port: {name: http}}}}
+    - host: www.green-wald.de
+      http: *site
